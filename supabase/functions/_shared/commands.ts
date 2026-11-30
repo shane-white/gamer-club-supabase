@@ -7,20 +7,31 @@ const supabase = createClient(
   Deno.env.get("SUPABASE_ANON_KEY")!,
 );
 
-const { data: monthData, error: _monthError } = await supabase
-  .from("Months")
-  .select("name, is_voting_open, is_noms_open")
-  .eq("is_current", true);
-//console.log(JSON.stringify(data));
+// Loads the current month and its nominations. Called at the start of each
+// command rather than at module load, because a warm worker can serve many
+// requests and module-level values would go stale (e.g. after gc-new-month).
+const getCurrentMonth = async () => {
+  const { data: monthData, error: _monthError } = await supabase
+    .from("Months")
+    .select("name, is_voting_open, is_noms_open")
+    .eq("is_current", true);
 
-const currentMonth = monthData![0].name;
-const isVotingOpen = monthData![0].is_voting_open;
-const isNominationsOpen = monthData![0].is_noms_open;
+  const currentMonth: string = monthData![0].name;
+  const isVotingOpen: boolean = monthData![0].is_voting_open;
+  const isNominationsOpen: boolean = monthData![0].is_noms_open;
 
-const { data: nominations, error: _gameListError } = await supabase
-  .from("Game Nominations")
-  .select("record_id, Name")
-  .contains("Month", [currentMonth]);
+  const { data: nominations, error: _gameListError } = await supabase
+    .from("Game Nominations")
+    .select("record_id, Name")
+    .contains("Month", [currentMonth]);
+
+  return {
+    currentMonth,
+    isVotingOpen,
+    isNominationsOpen,
+    nominations: (nominations ?? []) as any[],
+  };
+};
 
 // Scores each contender from ballots, where a ballot is an ordered list of
 // game ids (index 0 = 1st choice = 3 points, index 1 = 2 points, index 2 = 1).
@@ -36,7 +47,7 @@ const scoreBallots = (ballots: any[][], contenderIds: any[]) => {
   return scores;
 };
 
-const calculateVoteScores = (allVotes: any) => {
+const calculateVoteScores = (allVotes: any, nominations: any[]) => {
   const ballots = allVotes!.map((vote: any) => [
     vote.vote1,
     vote.vote2,
@@ -58,7 +69,7 @@ const calculateVoteScores = (allVotes: any) => {
 // games are eliminated and each ballot's remaining tied games are promoted up
 // to fill the vacated higher slots, then scores are recalculated. This repeats
 // until a single game leads, or every remaining game is tied (all win).
-const calculateWinners = (allVotes: any) => {
+const calculateWinners = (allVotes: any, nominations: any[]) => {
   let ballots: any[][] = allVotes!.map((vote: any) => [
     vote.vote1,
     vote.vote2,
@@ -78,26 +89,29 @@ const calculateWinners = (allVotes: any) => {
     }
 
     contenderIds = tiedIds;
-    tieBreakRounds.push(tiedIds.map(gameNameById));
+    tieBreakRounds.push(tiedIds.map((id) => gameNameById(nominations, id)));
     // Drop eliminated games and shift the remaining ones up the ballot
     ballots = ballots.map((ballot) =>
       ballot.filter((id) => id && tiedIds.includes(id)),
     );
   }
 
-  return { winners: contenderIds.map(gameNameById), tieBreakRounds };
+  return {
+    winners: contenderIds.map((id) => gameNameById(nominations, id)),
+    tieBreakRounds,
+  };
 };
 
-const gameNameById = (id: any) =>
-  nominations!.find((game: any) => game.record_id === id)?.Name;
+const gameNameById = (nominations: any[], id: any) =>
+  nominations.find((game: any) => game.record_id === id)?.Name;
 
 const formatGameList = (names: string[]) =>
   names.length <= 2
     ? names.join(" and ")
     : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
 
-const describeOutcome = (allVotes: any) => {
-  const { winners, tieBreakRounds } = calculateWinners(allVotes);
+const describeOutcome = (allVotes: any, nominations: any[]) => {
+  const { winners, tieBreakRounds } = calculateWinners(allVotes, nominations);
   if (winners.length === 0) {
     return { winnerText: null, tieBreakText: "" };
   }
@@ -116,7 +130,7 @@ const describeOutcome = (allVotes: any) => {
   return { winnerText, tieBreakText };
 };
 
-const fetchAllVotes = async () => {
+const fetchAllVotes = async (currentMonth: string) => {
   const { data: allVotes, error: _allVoteError } = await supabase
     .from("new_votes")
     .select("vote1, vote2, vote3")
@@ -125,14 +139,15 @@ const fetchAllVotes = async () => {
 };
 
 export const endVote = async () => {
-  const allVotes = await fetchAllVotes();
+  const { currentMonth, nominations } = await getCurrentMonth();
+  const allVotes = await fetchAllVotes(currentMonth);
   const { error: _updateMonthsError } = await supabase
     .from("Months")
     .update({ is_voting_open: false })
     .eq("name", currentMonth);
 
   console.log(_updateMonthsError);
-  const { winnerText, tieBreakText } = describeOutcome(allVotes);
+  const { winnerText, tieBreakText } = describeOutcome(allVotes, nominations);
 
   return json({
     type: 4,
@@ -145,8 +160,9 @@ export const endVote = async () => {
 };
 
 export const previewOutcome = async () => {
-  const allVotes = await fetchAllVotes();
-  const { winnerText, tieBreakText } = describeOutcome(allVotes);
+  const { currentMonth, nominations } = await getCurrentMonth();
+  const allVotes = await fetchAllVotes(currentMonth);
+  const { winnerText, tieBreakText } = describeOutcome(allVotes, nominations);
 
   if (!winnerText) {
     return json({
@@ -157,7 +173,7 @@ export const previewOutcome = async () => {
     });
   }
 
-  const voteScores = calculateVoteScores(allVotes).sort(
+  const voteScores = calculateVoteScores(allVotes, nominations).sort(
     (a: any, b: any) => b.score - a.score,
   );
 
@@ -171,7 +187,8 @@ export const previewOutcome = async () => {
   });
 };
 
-export const listGames = () => {
+export const listGames = async () => {
+  const { currentMonth, nominations } = await getCurrentMonth();
   const nominatedGameNames = nominations!.map((game: any) => game.Name);
   return json({
     // Type 4 responds with the below message retaining the user's
@@ -186,6 +203,7 @@ export const listGames = () => {
 };
 
 export const nominateGame = async (command: any, member: any) => {
+  const { currentMonth, isNominationsOpen } = await getCurrentMonth();
   if (!isNominationsOpen) {
     return json({
       // Type 4 responds with the below message retaining the user's
@@ -223,6 +241,7 @@ export const nominateGame = async (command: any, member: any) => {
 };
 
 export const handleVoting = async (data: any, member: any) => {
+  const { currentMonth, isVotingOpen, nominations } = await getCurrentMonth();
   // get game nominations for current month, and their record id
 
   if (!isVotingOpen) {
@@ -432,7 +451,7 @@ export const handleVoting = async (data: any, member: any) => {
       .from("new_votes")
       .select("vote1, vote2, vote3")
       .eq("vote_month", currentMonth);
-    const voteScores = calculateVoteScores(allVotes!).sort(
+    const voteScores = calculateVoteScores(allVotes!, nominations).sort(
       (a: any, b: any) => b.score - a.score,
     );
 
@@ -452,6 +471,7 @@ export const handleVoting = async (data: any, member: any) => {
 };
 
 export const voteForGame = async () => {
+  const { currentMonth, nominations } = await getCurrentMonth();
   // close nominations for current month
   await supabase
     .from("Months")
@@ -539,6 +559,7 @@ export const voteForGame = async () => {
 };
 
 export const vetoGame = async (command: any, member: any) => {
+  const { currentMonth } = await getCurrentMonth();
   const gameName = command.options.find(
     (option: { name: string; value: string }) => option.name === "game_name",
   );
@@ -580,6 +601,7 @@ export const vetoGame = async (command: any, member: any) => {
 };
 
 export const myGcVotes = async (member: any) => {
+  const { currentMonth, nominations } = await getCurrentMonth();
   // Fetch the user's votes for the current month
   const { data: userVotes, error: _fetchError } = await supabase
     .from("new_votes")
@@ -622,6 +644,82 @@ export const myGcVotes = async (member: any) => {
     data: {
       content: message,
       flags: 64, // Ephemeral flag - only visible to the user
+    },
+  });
+};
+
+// Returns the name of the month after today's date, e.g. "December 2026".
+const nextMonthName = () => {
+  const now = new Date();
+  const next = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+  );
+  return next.toLocaleString("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+};
+
+export const newMonth = async (command: any) => {
+  const customName = command.options
+    ?.find(
+      (option: { name: string; value: string }) => option.name === "month_name",
+    )
+    ?.value?.trim();
+  const monthName = customName || nextMonthName();
+
+  const { data: existing } = await supabase
+    .from("Months")
+    .select("name")
+    .eq("name", monthName);
+  if (existing && existing.length > 0) {
+    return json({
+      type: 4,
+      data: { content: `A month named ${monthName} already exists.` },
+    });
+  }
+
+  // Insert the new month first (not current yet) so a failure here leaves the
+  // existing current month untouched.
+  const { error: insertError } = await supabase.from("Months").insert([
+    {
+      name: monthName,
+      is_current: false,
+      is_noms_open: true,
+      is_voting_open: false,
+    },
+  ]);
+  if (insertError) {
+    console.log(insertError);
+    return json({
+      type: 4,
+      data: { content: `Failed to create ${monthName}.` },
+    });
+  }
+
+  const { error: clearError } = await supabase
+    .from("Months")
+    .update({ is_current: false })
+    .eq("is_current", true);
+  const { error: setError } = await supabase
+    .from("Months")
+    .update({ is_current: true })
+    .eq("name", monthName);
+  if (clearError || setError) {
+    console.log(clearError, setError);
+    return json({
+      type: 4,
+      data: {
+        content: `Created ${monthName}, but failed to make it the current month. Check the Months table.`,
+      },
+    });
+  }
+
+  return json({
+    type: 4,
+    data: {
+      content: `Nominations for ${monthName} have begun! Use /nominate to nominate a game. User /gc-games to see the games already nominated for this month.`,
     },
   });
 };

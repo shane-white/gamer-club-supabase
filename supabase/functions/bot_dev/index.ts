@@ -12,6 +12,7 @@ import {
   endVote,
   myGcVotes,
   previewOutcome,
+  newMonth,
 } from "../_shared/commands.ts";
 import { adminWrapper } from "../_shared/auth.ts";
 
@@ -90,6 +91,10 @@ async function home(request: Request) {
     }
     if (data.name === "preview-outcome") {
       return await previewOutcome();
+    }
+    if (data.name === "gc-new-month") {
+      const newMonthCommand = adminWrapper(member.user.username, newMonth);
+      return (await newMonthCommand)(data);
     }
   }
 
