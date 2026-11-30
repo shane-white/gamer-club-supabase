@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
-import { json } from "sift";
+import { json } from "./http.ts";
 
 const admins = ["turbo_puns", "thecutout"];
 

@@ -1,5 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
-import { json } from "sift";
+import { json } from "./http.ts";
 import { createClient } from "supabase";
 
 const supabase = createClient(
@@ -22,49 +22,151 @@ const { data: nominations, error: _gameListError } = await supabase
   .select("record_id, Name")
   .contains("Month", [currentMonth]);
 
-const calculateVoteScores = (allVotes: any) => {
-  const voteScores = nominations!.map((game: any) => ({
-    gameId: game.record_id,
-    gameName: game.Name,
-    score: 0,
-  }));
-
-  allVotes!.forEach((vote: any) => {
-    if (vote.vote1) {
-      voteScores.find((score: any) => score.gameId === vote.vote1)!.score += 3;
-    }
-    if (vote.vote2) {
-      voteScores.find((score: any) => score.gameId === vote.vote2)!.score += 2;
-    }
-    if (vote.vote3) {
-      voteScores.find((score: any) => score.gameId === vote.vote3)!.score += 1;
-    }
+// Scores each contender from ballots, where a ballot is an ordered list of
+// game ids (index 0 = 1st choice = 3 points, index 1 = 2 points, index 2 = 1).
+const scoreBallots = (ballots: any[][], contenderIds: any[]) => {
+  const scores = new Map(contenderIds.map((id) => [id, 0]));
+  ballots.forEach((ballot) => {
+    ballot.forEach((gameId, index) => {
+      if (gameId && scores.has(gameId)) {
+        scores.set(gameId, scores.get(gameId)! + (3 - index));
+      }
+    });
   });
-
-  return voteScores;
+  return scores;
 };
 
-export const endVote = async () => {
+const calculateVoteScores = (allVotes: any) => {
+  const ballots = allVotes!.map((vote: any) => [
+    vote.vote1,
+    vote.vote2,
+    vote.vote3,
+  ]);
+  const scores = scoreBallots(
+    ballots,
+    nominations!.map((game: any) => game.record_id),
+  );
+
+  return nominations!.map((game: any) => ({
+    gameId: game.record_id,
+    gameName: game.Name,
+    score: scores.get(game.record_id)!,
+  }));
+};
+
+// Determines the winner(s). If multiple games tie for the top score, all other
+// games are eliminated and each ballot's remaining tied games are promoted up
+// to fill the vacated higher slots, then scores are recalculated. This repeats
+// until a single game leads, or every remaining game is tied (all win).
+const calculateWinners = (allVotes: any) => {
+  let ballots: any[][] = allVotes!.map((vote: any) => [
+    vote.vote1,
+    vote.vote2,
+    vote.vote3,
+  ]);
+  let contenderIds: any[] = nominations!.map((game: any) => game.record_id);
+  const tieBreakRounds: string[][] = [];
+
+  while (contenderIds.length > 1) {
+    const scores = scoreBallots(ballots, contenderIds);
+    const topScore = Math.max(...scores.values());
+    const tiedIds = contenderIds.filter((id) => scores.get(id) === topScore);
+
+    if (tiedIds.length === 1 || tiedIds.length === contenderIds.length) {
+      contenderIds = tiedIds;
+      break;
+    }
+
+    contenderIds = tiedIds;
+    tieBreakRounds.push(tiedIds.map(gameNameById));
+    // Drop eliminated games and shift the remaining ones up the ballot
+    ballots = ballots.map((ballot) =>
+      ballot.filter((id) => id && tiedIds.includes(id)),
+    );
+  }
+
+  return { winners: contenderIds.map(gameNameById), tieBreakRounds };
+};
+
+const gameNameById = (id: any) =>
+  nominations!.find((game: any) => game.record_id === id)?.Name;
+
+const formatGameList = (names: string[]) =>
+  names.length <= 2
+    ? names.join(" and ")
+    : `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+
+const describeOutcome = (allVotes: any) => {
+  const { winners, tieBreakRounds } = calculateWinners(allVotes);
+  if (winners.length === 0) {
+    return { winnerText: null, tieBreakText: "" };
+  }
+
+  const winnerText =
+    winners.length === 1
+      ? winners[0]
+      : `a tie between ${formatGameList(winners)}`;
+  const tieBreakText = tieBreakRounds
+    .map(
+      (tied, i) =>
+        `\nTie-break round ${i + 1}: ${formatGameList(tied)} were tied for the top score.`,
+    )
+    .join("");
+
+  return { winnerText, tieBreakText };
+};
+
+const fetchAllVotes = async () => {
   const { data: allVotes, error: _allVoteError } = await supabase
     .from("new_votes")
     .select("vote1, vote2, vote3")
     .eq("vote_month", currentMonth);
+  return allVotes ?? [];
+};
+
+export const endVote = async () => {
+  const allVotes = await fetchAllVotes();
   const { error: _updateMonthsError } = await supabase
     .from("Months")
     .update({ is_voting_open: false })
     .eq("name", currentMonth);
 
   console.log(_updateMonthsError);
-  const voteScores = calculateVoteScores(allVotes!).sort(
-    (a: any, b: any) => b.score - a.score,
-  );
-
-  const winner = voteScores[0].gameName;
+  const { winnerText, tieBreakText } = describeOutcome(allVotes);
 
   return json({
     type: 4,
     data: {
-      content: `The winner of the vote for ${currentMonth} is ${winner}!`,
+      content: winnerText
+        ? `The winner of the vote for ${currentMonth} is ${winnerText}!${tieBreakText}`
+        : `There are no games nominated for ${currentMonth}.`,
+    },
+  });
+};
+
+export const previewOutcome = async () => {
+  const allVotes = await fetchAllVotes();
+  const { winnerText, tieBreakText } = describeOutcome(allVotes);
+
+  if (!winnerText) {
+    return json({
+      type: 4,
+      data: {
+        content: `There are no games nominated for ${currentMonth}.`,
+      },
+    });
+  }
+
+  const voteScores = calculateVoteScores(allVotes).sort(
+    (a: any, b: any) => b.score - a.score,
+  );
+
+  return json({
+    type: 4,
+    data: {
+      content: `If voting closed now, the winner for ${currentMonth} would be ${winnerText}!${tieBreakText}\n\nPreview vote scores:\n${voteScores
+        .map((vote) => vote.score + ": " + vote.gameName)
+        .join("\n")}`,
     },
   });
 };

@@ -1,7 +1,5 @@
-// Sift is a small routing library that abstracts away details like starting a
-// listener on a port, and provides a simple function (serve) that has an API
-// to invoke a function for a specific path.
-import { json, serve, validateRequest } from "sift";
+// Deno.serve starts the HTTP listener and invokes home() for every request.
+import { json, validateRequest } from "../_shared/http.ts";
 // TweetNaCl is a cryptography library that we use to verify requests
 // from Discord.
 import nacl from "nacl";
@@ -13,6 +11,7 @@ import {
   voteForGame,
   endVote,
   myGcVotes,
+  previewOutcome,
 } from "../_shared/commands.ts";
 import { adminWrapper } from "../_shared/auth.ts";
 
@@ -22,10 +21,8 @@ enum DiscordCommandType {
   MessageComponent = 3,
 }
 
-// For all requests to "/" endpoint, we want to invoke home() handler.
-serve({
-  "/bot_dev": home,
-});
+// Supabase routes every request for this function to home().
+Deno.serve(home);
 
 // The main logic of the Discord Slash Command is defined in this function.
 async function home(request: Request) {
@@ -90,6 +87,9 @@ async function home(request: Request) {
     }
     if (data.name === "my-gc-votes") {
       return await myGcVotes(member);
+    }
+    if (data.name === "preview-outcome") {
+      return await previewOutcome();
     }
   }
 
